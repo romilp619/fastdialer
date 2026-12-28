@@ -68,9 +68,9 @@ func (z *zone) handle(w dns.ResponseWriter, r *dns.Msg) {
 	z.total.Add(1)
 	z.mu.Lock()
 	z.queries[name]++
+	addrs, ok := z.records[name]
 	z.mu.Unlock()
 
-	addrs, ok := z.records[name]
 	if !ok {
 		msg.Rcode = z.rcode
 		_ = w.WriteMsg(msg)
@@ -86,6 +86,17 @@ func (z *zone) handle(w dns.ResponseWriter, r *dns.Msg) {
 		}
 	}
 	_ = w.WriteMsg(msg)
+}
+
+// set changes the answer for name; nil addrs removes it.
+func (z *zone) set(name string, addrs []string) {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	if addrs == nil {
+		delete(z.records, name)
+		return
+	}
+	z.records[name] = addrs
 }
 
 // count returns the number of queries for name.
@@ -363,6 +374,80 @@ func TestNegativeCacheTTL(t *testing.T) {
 		_, _ = d.GetDNSData("gone.test")
 		require.Greater(t, base.total.Load(), asked)
 	})
+}
+
+// TestDNSCacheTTL ensures a cached answer is used until it is DNSCacheTTL
+// old, and the name is then resolved again.
+func TestDNSCacheTTL(t *testing.T) {
+	const ttl = 200 * time.Millisecond
+	for name, cacheType := range map[string]CacheType{"memory": Memory, "hybrid": Hybrid} {
+		t.Run(name, func(t *testing.T) {
+			base := startZone(t, map[string][]string{"moved.test": {"192.0.2.1"}})
+			d := newDNSTestDialer(t, nil, base, func(o *Options) {
+				o.CacheType = cacheType
+				o.DNSCacheTTL = ttl
+			})
+			data, err := d.GetDNSData("moved.test")
+			require.NoError(t, err)
+			require.Equal(t, []string{"192.0.2.1"}, data.A)
+			asked := base.count("moved.test")
+
+			base.set("moved.test", []string{"192.0.2.2"})
+			data, err = d.GetDNSData("moved.test")
+			require.NoError(t, err)
+			require.Equal(t, []string{"192.0.2.1"}, data.A, "answered from the cache within the ttl")
+			require.Equal(t, asked, base.count("moved.test"))
+
+			time.Sleep(ttl + 50*time.Millisecond)
+			_, err = d.GetDNSDataFromCache("moved.test")
+			require.ErrorIs(t, err, NoDNSDataError, "an expired answer is not returned")
+			data, err = d.GetDNSData("moved.test")
+			require.NoError(t, err)
+			require.Equal(t, []string{"192.0.2.2"}, data.A)
+			require.Greater(t, base.count("moved.test"), asked)
+		})
+	}
+	t.Run("unset keeps answers", func(t *testing.T) {
+		base := startZone(t, map[string][]string{"kept.test": {"192.0.2.1"}})
+		d := newDNSTestDialer(t, nil, base, func(o *Options) { o.DNSCacheTTL = 0 })
+		d.dnsTTL = 0 // independent of DNS_CACHE_TTL in the environment
+		_, err := d.GetDNSData("kept.test")
+		require.NoError(t, err)
+		asked := base.count("kept.test")
+
+		base.set("kept.test", []string{"192.0.2.2"})
+		time.Sleep(ttl + 50*time.Millisecond)
+		data, err := d.GetDNSData("kept.test")
+		require.NoError(t, err)
+		require.Equal(t, []string{"192.0.2.1"}, data.A)
+		require.Equal(t, asked, base.count("kept.test"))
+	})
+	t.Run("failed re-resolution is not answered from the old answer", func(t *testing.T) {
+		base := startZone(t, map[string][]string{"removed.test": {"192.0.2.1"}})
+		d := newDNSTestDialer(t, nil, base, func(o *Options) { o.DNSCacheTTL = ttl })
+		_, err := d.GetDNSData("removed.test")
+		require.NoError(t, err)
+
+		base.set("removed.test", nil)
+		time.Sleep(ttl + 50*time.Millisecond)
+		_, err = d.GetDNSData("removed.test")
+		require.True(t, errkit.Is(err, ResolveHostError), "got %v", err)
+	})
+}
+
+func TestDNSCacheTTLDefault(t *testing.T) {
+	saved := DNSCacheTTL
+	t.Cleanup(func() { DNSCacheTTL = saved })
+
+	DNSCacheTTL = 0
+	require.Zero(t, dnsCacheTTL(0))
+	require.Equal(t, time.Minute, dnsCacheTTL(time.Minute))
+	require.Zero(t, dnsCacheTTL(-1))
+
+	DNSCacheTTL = time.Hour
+	require.Equal(t, time.Hour, dnsCacheTTL(0), "DNS_CACHE_TTL applies when the option is unset")
+	require.Equal(t, time.Minute, dnsCacheTTL(time.Minute))
+	require.Zero(t, dnsCacheTTL(-1), "a negative option turns it off")
 }
 
 // TestCacheMemoryMaxItems ensures the option, ignored before, bounds the DNS

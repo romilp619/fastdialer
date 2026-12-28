@@ -42,6 +42,9 @@ var (
 	// MaxDialCacheSize is the number of addresses whose dial state is kept
 	// when Options.DialCacheMaxItems is not set.
 	MaxDialCacheSize = DefaultMaxDialCacheItems
+	// DNSCacheTTL is the Options.DNSCacheTTL of a Dialer that does not set
+	// one. The DNS_CACHE_TTL environment variable sets it, e.g. "5m".
+	DNSCacheTTL time.Duration
 )
 
 func init() {
@@ -55,6 +58,7 @@ func init() {
 	}
 	MaxDNSCacheSize = maxDnsCacheSize
 	MaxDNSItems = env.GetEnvOrDefault("MAX_DNS_ITEMS", DefaultMaxDNSItems)
+	DNSCacheTTL = env.GetEnvOrDefault("DNS_CACHE_TTL", time.Duration(0))
 
 	// Register DNS types with gob encoder
 	gob.Register(&dns.SOA{})
@@ -92,6 +96,8 @@ type Dialer struct {
 	mDnsCache gcache.Cache[string, *retryabledns.DNSData]
 	// negDnsCache holds the names that recently had no address
 	negDnsCache gcache.Cache[string, struct{}]
+	// dnsTTL is Options.DNSCacheTTL, or DNSCacheTTL; zero keeps answers
+	dnsTTL time.Duration
 	// memory/disk untyped ([]byte) cache
 	hmDnsCache    *hybrid.HybridMap
 	hostsFileData *hybrid.HybridMap
@@ -237,6 +243,7 @@ func NewDialer(options Options) (*Dialer, error) {
 			return gcache.New[string, *utils.DialWrap](dialCacheSize).Build()
 		}),
 		dialErrorTTL: options.DialErrorCacheTTL,
+		dnsTTL:       dnsCacheTTL(options.DNSCacheTTL),
 		tlsQuirks: newLazyCache(func() gcache.Cache[string, tlsQuirk] {
 			return gcache.New[string, tlsQuirk](dialCacheSize).LRU().Build()
 		}),
@@ -265,6 +272,15 @@ func NewDialer(options Options) (*Dialer, error) {
 	}
 
 	return d, nil
+}
+
+// dnsCacheTTL returns the max age of a cached answer for option, zero for none.
+func dnsCacheTTL(option time.Duration) time.Duration {
+	ttl := option
+	if ttl == 0 {
+		ttl = DNSCacheTTL
+	}
+	return max(ttl, 0)
 }
 
 func createNetworkPolicy(options Options) (*networkpolicy.NetworkPolicy, error) {
@@ -469,21 +485,46 @@ func (d *Dialer) GetDNSDataFromCache(hostname string) (*retryabledns.DNSData, er
 	if d.hostsFileData != nil {
 		dataBytes, ok = d.hostsFileData.Get(metafiles.NormalizeHost(hostname))
 	}
-	if !ok {
-		if d.mDnsCache != nil {
-			return d.mDnsCache.GetIFPresent(hostname)
-		}
-		if d.hmDnsCache == nil {
-			return nil, NoDNSDataError
-		}
-
-		dataBytes, ok = d.hmDnsCache.Get(hostname)
-		if !ok {
-			return nil, NoDNSDataError
-		}
+	if ok {
+		err := data.Unmarshal(dataBytes)
+		return &data, err
 	}
-	err := data.Unmarshal(dataBytes)
-	return &data, err
+	if d.mDnsCache != nil {
+		cached, err := d.mDnsCache.GetIFPresent(hostname)
+		if err != nil || d.dnsTTLLeft(cached) < 0 {
+			return nil, NoDNSDataError
+		}
+		return cached, nil
+	}
+	if d.hmDnsCache == nil {
+		return nil, NoDNSDataError
+	}
+	dataBytes, ok = d.hmDnsCache.Get(hostname)
+	if !ok {
+		return nil, NoDNSDataError
+	}
+	if err := data.Unmarshal(dataBytes); err != nil {
+		return nil, err
+	}
+	if d.dnsTTLLeft(&data) < 0 {
+		return nil, NoDNSDataError
+	}
+	return &data, nil
+}
+
+// dnsTTLLeft returns how long the cached answer data stays valid: zero when it
+// does not expire, negative once it has expired. An answer that is not from
+// a resolver, such as one for an ip address or from the hosts file, has no
+// timestamp and does not expire.
+func (d *Dialer) dnsTTLLeft(data *retryabledns.DNSData) time.Duration {
+	if d.dnsTTL <= 0 || data == nil || data.Timestamp.IsZero() {
+		return 0
+	}
+	left := time.Until(data.Timestamp.Add(d.dnsTTL))
+	if left <= 0 {
+		return -1
+	}
+	return left
 }
 
 // GetDNSData returns the addresses of hostname. Concurrent calls for one name,

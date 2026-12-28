@@ -124,6 +124,16 @@ type Options struct {
 	// negative cache.
 	DNSNegativeCacheTTL time.Duration
 
+	// DNSCacheTTL is how long a resolved name is answered from the cache.
+	// After it, the name is resolved again, and dials of its addresses stop
+	// using the ips of the old answer. A resolution that fails is not
+	// replaced by the old answer.
+	//
+	// Default is [DNSCacheTTL], unset unless the DNS_CACHE_TTL environment
+	// variable sets it. Zero or a negative value keeps answers until they are
+	// evicted or the Dialer is closed.
+	DNSCacheTTL time.Duration
+
 	// DialErrorCacheTTL is how long the failure of the first dial to an
 	// address is returned to later dials of that address without dialing
 	// again. After it, the address is resolved and dialed anew. Failures

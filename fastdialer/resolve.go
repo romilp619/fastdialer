@@ -485,6 +485,10 @@ func (d *Dialer) resolveAndCache(hostname string) (*retryabledns.DNSData, error)
 	data = trimDNSData(data)
 	// normalize host to original input for caching/telemetry consistency.
 	data.Host = hostname
+	if data.Timestamp.IsZero() {
+		// the age of the answer is read from it, see dnsTTLLeft
+		data.Timestamp = time.Now()
+	}
 
 	if d.mDnsCache != nil {
 		if setErr := d.mDnsCache.Set(hostname, data); setErr != nil {

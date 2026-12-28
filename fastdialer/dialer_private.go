@@ -218,7 +218,7 @@ func (d *Dialer) dial(ctx context.Context, opts *dialOptions) (conn net.Conn, er
 		opts.ips = []string{ip}
 		opts.port = port
 	} else {
-		ips, err := d.allowedIPs(ctx, opts)
+		ips, _, err := d.allowedIPs(ctx, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -325,7 +325,7 @@ func (d *Dialer) newDialWrap(ctx context.Context, opts *dialOptions) (*utils.Dia
 	if dw, ok := d.cachedDialWrap(opts); ok {
 		return dw, nil
 	}
-	ips, err := d.allowedIPs(ctx, opts)
+	ips, ttl, err := d.allowedIPs(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -339,7 +339,13 @@ func (d *Dialer) newDialWrap(ctx context.Context, opts *dialOptions) (*utils.Dia
 		key := opts.key
 		dw.SetAttemptHook(func(err error) { d.recordDialAttempt(key, err) })
 	}
-	if err := d.dialCache.Set(opts.key, dw); err != nil {
+	// the wrap expires with the answer its ips are from
+	if ttl > 0 {
+		err = d.dialCache.SetWithExpire(opts.key, dw, ttl)
+	} else {
+		err = d.dialCache.Set(opts.key, dw)
+	}
+	if err != nil {
 		return nil, errkit.Wrap(err, "could not set dialwrap")
 	}
 	return dw, nil
@@ -348,8 +354,9 @@ func (d *Dialer) newDialWrap(ctx context.Context, opts *dialOptions) (*utils.Dia
 // allowedIPs returns the ips the address of opts may be dialed at: the ip it
 // is pinned to or the ips its host resolves to, less those the network policy,
 // the port lists and OnValidateTarget reject, which are reported to
-// OnInvalidTarget.
-func (d *Dialer) allowedIPs(ctx context.Context, opts *dialOptions) ([]string, error) {
+// OnInvalidTarget. ttl is how long the answer the ips are from stays valid,
+// zero when it does not expire.
+func (d *Dialer) allowedIPs(ctx context.Context, opts *dialOptions) (ips []string, ttl time.Duration, err error) {
 	hostname, port := opts.hostname, opts.port
 	// hostname rules are regexes, which networkpolicy only applies to
 	// hostnames, never to the resolved ips
@@ -357,19 +364,23 @@ func (d *Dialer) allowedIPs(ctx context.Context, opts *dialOptions) ([]string, e
 		if d.options.OnInvalidTarget != nil {
 			d.options.OnInvalidTarget(hostname, "", port)
 		}
-		return nil, NoAddressAllowedError
+		return nil, 0, NoAddressAllowedError
 	}
 
-	var ips []string
 	if opts.fixedIP != "" {
 		ips = []string{opts.fixedIP}
 	} else {
 		data, err := d.resolve(ctx, hostname)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if len(data.A)+len(data.AAAA) == 0 {
-			return nil, NoAddressFoundError
+			return nil, 0, NoAddressFoundError
+		}
+		ttl = d.dnsTTLLeft(data)
+		if ttl < 0 {
+			// expired after it was read: good for this dial only
+			ttl = time.Nanosecond
 		}
 		ips = make([]string, 0, len(data.A)+len(data.AAAA))
 		ips = append(ips, data.A...)
@@ -390,9 +401,9 @@ func (d *Dialer) allowedIPs(ctx context.Context, opts *dialOptions) ([]string, e
 		filteredIPs = append(filteredIPs, ip)
 	}
 	if len(filteredIPs) == 0 {
-		return nil, NoAddressAllowedError
+		return nil, 0, NoAddressAllowedError
 	}
-	return filteredIPs, nil
+	return filteredIPs, ttl, nil
 }
 
 func (d *Dialer) dialIPS(ctx context.Context, l4 l4dialer, opts *dialOptions) (conn net.Conn, err error) {
